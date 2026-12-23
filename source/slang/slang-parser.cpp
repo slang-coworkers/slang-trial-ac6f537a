@@ -2991,7 +2991,18 @@ static Expr* tryParseGenericApp(Parser* parser, Expr* base)
         // If we have access to a semantic visitor, we can check the base
         // and see if it refers to a generic.
         auto checkedBase = parser->semanticsVisitor->CheckTerm(base);
-        if (auto declRefExpr = as<DeclRefExpr>(checkedBase))
+
+        // Checking the base can introduce temporaries, in which case the
+        // checked term comes back wrapped in an outer `let` (e.g. when
+        // looking up a member on a value of existential type). Classify the
+        // checked term inside any such wrapper, but only use the checked
+        // form in place of `base` when no wrapper's bindings would be lost.
+        Expr* checkedTerm = checkedBase;
+        while (auto letExpr = as<LetExpr>(checkedTerm))
+            checkedTerm = letExpr->body;
+        bool checkedInPlace = checkedTerm == checkedBase;
+
+        if (auto declRefExpr = as<DeclRefExpr>(checkedTerm))
         {
             if (declRefExpr->declRef.is<GenericDecl>())
             {
@@ -3014,7 +3025,7 @@ static Expr* tryParseGenericApp(Parser* parser, Expr* base)
                 baseKind = BaseGenericKind::NonGeneric;
             }
         }
-        else if (auto overloadedExpr = as<OverloadedExpr>(checkedBase))
+        else if (auto overloadedExpr = as<OverloadedExpr>(checkedTerm))
         {
             baseKind = BaseGenericKind::NonGeneric;
             for (auto candidate : overloadedExpr->lookupResult2)
@@ -3028,9 +3039,24 @@ static Expr* tryParseGenericApp(Parser* parser, Expr* base)
                 }
             }
         }
+        else if (!parser->semanticsVisitor->IsErrorExpr(checkedBase))
+        {
+            // The base checked successfully, but not to a name that could refer to
+            // a generic (e.g. a vector swizzle like `v.y` checks to a `SwizzleExpr`),
+            // so the `<` must be a comparison operator. A base that did not check
+            // cleanly stays unclassified, so that broken code keeps getting the
+            // generic-based error messages from the speculative parse below. This
+            // holds even when the checked term sits inside a `let` wrapper; the
+            // classification only reads the wrapper, and the parsed `base` is what
+            // gets used below, so no temporary bindings are lost either way.
+            baseKind = BaseGenericKind::NonGeneric;
+        }
 
-        if (as<MemberExpr>(base) &&
-            (as<DeclRefExpr>(checkedBase) || as<OverloadedExpr>(checkedBase)))
+        // Use the checked form of a member access whenever checking succeeded,
+        // so that an expression that was already checked (and possibly rewritten,
+        // e.g. by an implicit dereference) here never gets checked a second time.
+        if (as<MemberExpr>(base) && checkedInPlace &&
+            !parser->semanticsVisitor->IsErrorExpr(checkedBase))
         {
             base = checkedBase;
         }
